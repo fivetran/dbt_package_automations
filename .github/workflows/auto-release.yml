@@ -26,17 +26,15 @@ jobs:
       - name: Determine new version and release notes
         id: new_version
         run: |
-          # Prefer the newest .changes/*.yml: exact version, and notes rendered
-          # by the same code that wrote the CHANGELOG.md entry.
+          # Version and notes come from the newest .changes/*.yml, rendered by the
+          # same code that wrote the CHANGELOG.md entry.
           VERSION=$(python /tmp/update_changelog.py release-notes extracted_notes.txt)
 
-          if [[ -n "$VERSION" ]]; then
-            echo "source=changes" >> $GITHUB_OUTPUT
-          else
-            # Fallback for repos without .changes/: first version string in CHANGELOG.md.
-            # -oP prints only the matched text; tr strips trailing whitespace/newline from the match
-            VERSION=$(grep -oP 'v[0-9]+.*' CHANGELOG.md | head -1 | tr -d '[:space:]')
-            echo "source=changelog" >> $GITHUB_OUTPUT
+          # No .changes/*.yml means nothing to release: a PR that only touched CI,
+          # seeds or integration_tests/ needs no entry, and the 45-day retention can
+          # have pruned the last one. Skip (see check_version) rather than fail.
+          if [[ -z "$VERSION" ]]; then
+            echo "::notice::No .changes/*.yml found. Skipping release creation."
           fi
 
           echo "Extracted version: $VERSION"
@@ -85,7 +83,10 @@ jobs:
       - name: Check version comparison
         id: check_version
         run: |
-          if [[ "${{ steps.new_version.outputs.version }}" == "${{ steps.recent_version.outputs.version }}" ]]; then
+          if [[ -z "${{ steps.new_version.outputs.version }}" ]]; then
+            echo "No version found in .changes/. Skipping release creation."
+            echo "should_create_release=skip" >> $GITHUB_OUTPUT
+          elif [[ "${{ steps.new_version.outputs.version }}" == "${{ steps.recent_version.outputs.version }}" ]]; then
             echo "Version is unchanged. Skipping release creation."
             echo "should_create_release=skip" >> $GITHUB_OUTPUT
           else
@@ -93,39 +94,9 @@ jobs:
             echo "should_create_release=create" >> $GITHUB_OUTPUT
           fi
 
-      - name: Extract release notes from CHANGELOG.md (fallback when no .changes/*.yml)
-        id: extract_notes
-        if: steps.new_version.outputs.source == 'changelog'
-        run: |
-          # \$ passes a literal $ (end-of-line anchor) to awk, so v1.0.0 doesn't match v1.0.0-b1
-          START_LINE=$(awk "/^# .*${{ steps.new_version.outputs.version }}\$/{print NR+1; exit}" CHANGELOG.md)
-
-          if [[ -z "$START_LINE" ]]; then
-            echo "Error: version header '${{ steps.new_version.outputs.version }}' not found in CHANGELOG.md"
-            exit 1
-          fi
-
-          if [[ "${{ steps.recent_version.outputs.version }}" == "__none__" ]]; then
-            END_LINE=$(wc -l < CHANGELOG.md)
-          else
-            END_LINE=$(awk "/^# .*${{ steps.recent_version.outputs.version }}\$/{print NR-1; exit}" CHANGELOG.md)
-
-            # Fallback: previous release may be a pre-release removed from the changelog (e.g. -b1/-a1 entries).
-            # Find the next H1 after the new version header instead.
-            if [[ -z "$END_LINE" || "$END_LINE" -le "$START_LINE" ]]; then
-              echo "Previous version header '${{ steps.recent_version.outputs.version }}' not found in changelog — falling back to next H1 boundary"
-              END_LINE=$(awk -v start="$START_LINE" 'NR > start && /^# /{print NR-1; exit}' CHANGELOG.md)
-              if [[ -z "$END_LINE" ]]; then
-                END_LINE=$(wc -l < CHANGELOG.md)
-              fi
-            fi
-          fi
-
-          echo "Extracting changelog lines $START_LINE to $END_LINE"
-          awk -v start_line="$START_LINE" -v end_line="$END_LINE" 'NR >= start_line && NR <= end_line' CHANGELOG.md > extracted_notes.txt
-
       - name: Format release notes for description
         id: format_notes
+        if: steps.check_version.outputs.should_create_release == 'create'
         run: |
           # Heredoc syntax required for multiline $GITHUB_OUTPUT values
           # Remove hyperlinks from contributor mentions: [@username](url) → @username
