@@ -93,7 +93,7 @@ jobs:
             echo "should_create_release=create" >> $GITHUB_OUTPUT
           fi
 
-      - name: Extract release notes from changelog
+      - name: Extract release notes from CHANGELOG.md (fallback when no .changes/*.yml)
         id: extract_notes
         if: steps.new_version.outputs.source == 'changelog'
         run: |

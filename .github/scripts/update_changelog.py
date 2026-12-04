@@ -16,6 +16,10 @@ Convention:
   newest .changes/*.yml is already the top release in main's CHANGELOG.md
   but its contents changed on this branch, that top entry is re-rendered
   in place rather than skipped. Older releases are never rewritten.
+
+`update_changelog.py release-notes <path>` is used by auto-release.yml
+instead: it writes the newest release's notes (its rendered entry minus the
+version header) to <path> and prints "v{version}", changing nothing else.
 """
 from __future__ import annotations
 
