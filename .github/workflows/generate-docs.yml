@@ -154,18 +154,34 @@ jobs:
     - name: Report docs failure to GitHub
       if: failure()
       run: |
-        curl -s -o /dev/null -X POST \
+        RESPONSE_FILE="$RUNNER_TEMP/status_response.json"
+        HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' -X POST \
           -H "Authorization: token ${{ secrets.GH_TOKEN }}" \
           "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.sha }}" \
           -d "{
             \"state\": \"failure\",
             \"context\": \"docs/generated\",
             \"description\": \"Docs generation failed - retry the docs generator\"
-          }"
+          }")
+        if [[ "$HTTP_CODE" != 2?? ]]; then
+          MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+          echo "::error::Could not post the docs/generated failure status (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+          exit 1
+        fi
 
     - name: Remove docs:ready label on failure
       if: failure()
       run: |
-        curl -s -o /dev/null -X DELETE \
+        RESPONSE_FILE="$RUNNER_TEMP/remove_label_response.json"
+        HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' -X DELETE \
           -H "Authorization: token ${{ secrets.GH_TOKEN }}" \
-          "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/docs:ready"
+          "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/docs:ready")
+        case "$HTTP_CODE" in
+          2??) echo "Removed docs:ready label" ;;
+          404) echo "docs:ready label was not on the PR - nothing to remove" ;;
+          *)
+            MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+            echo "::error::Could not remove docs:ready label (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+            exit 1
+            ;;
+        esac

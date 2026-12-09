@@ -43,8 +43,20 @@ jobs:
       - name: Get current version from Github (NOT including pre-releases)
         id: current_stable_version
         run: |
-          # /releases/latest returns 404 with no tag_name on first-ever release; // empty converts jq null to ""
-          CURRENT_STABLE_VERSION=$(curl -s "https://api.github.com/repos/${{ github.repository }}/releases/latest" | jq -r '.tag_name // empty')
+          RESPONSE_FILE="$RUNNER_TEMP/latest_release.json"
+          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' "https://api.github.com/repos/${{ github.repository }}/releases/latest")
+
+          # /releases/latest returns 404 on the first-ever release; any other error
+          # must not be mistaken for "no previous release".
+          case "$HTTP_CODE" in
+            2??) CURRENT_STABLE_VERSION=$(jq -r '.tag_name // empty' "$RESPONSE_FILE") ;;
+            404) CURRENT_STABLE_VERSION="" ;;
+            *)
+              MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+              echo "::error::Could not read the latest release (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+              exit 1
+              ;;
+          esac
 
           if [[ -z "$CURRENT_STABLE_VERSION" ]]; then
             echo "No previous stable release found."
@@ -57,20 +69,23 @@ jobs:
       - name: Get current version from GitHub (including pre-releases)
         id: recent_version
         run: |
-          RESPONSE=$(curl -s https://api.github.com/repos/${{ github.repository }}/releases)
+          RESPONSE_FILE="$RUNNER_TEMP/releases.json"
+          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' "https://api.github.com/repos/${{ github.repository }}/releases")
 
-          # else empty handles non-array responses (e.g. rate limit errors) without crashing
-          RECENT_VERSION=$(echo "$RESPONSE" | jq -r '
-            if type == "array" then
-              map(select(.draft == false)) |
-              sort_by(.published_at) |
-              reverse |
-              .[0] // {} |
-              .tag_name // empty
-            else
-              empty
-            end
-          ')
+          # An error (e.g. rate limit) must not be mistaken for "no previous release".
+          if [[ "$HTTP_CODE" != 2?? ]] || ! jq -e 'type == "array"' "$RESPONSE_FILE" > /dev/null; then
+            MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+            echo "::error::Could not list releases (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+            exit 1
+          fi
+
+          RECENT_VERSION=$(jq -r '
+            map(select(.draft == false)) |
+            sort_by(.published_at) |
+            reverse |
+            .[0] // {} |
+            .tag_name // empty
+          ' "$RESPONSE_FILE")
 
           if [[ -z "$RECENT_VERSION" ]]; then
             echo "No previous release found."

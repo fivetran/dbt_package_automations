@@ -99,28 +99,64 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
+          # Fail loudly on API errors (e.g. a GH_TOKEN that lost SAML SSO
+          # authorization) instead of comparing error JSON as if it were a timestamp.
+          set -o pipefail
+          TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+
           # A label applied after this check was triggered already started a docs
           # run for this commit, so leave it - generate-docs.yml removes it if that
           # run fails. A re-run is measured from when the re-run started.
-          CHECK_STARTED=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --jq 'if .run_attempt > 1 then .run_started_at else .created_at end' || true)
-          LABELED_AT=$(gh api --paginate "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/timeline" \
-            --jq '.[] | select(.event == "labeled" and .label.name == "docs:ready") | .created_at' | tail -1 || true)
+          if ! CHECK_STARTED=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+              --jq 'if .run_attempt > 1 then .run_started_at else .created_at end'); then
+            echo "::error::Could not read this workflow run from the GitHub API: $CHECK_STARTED"
+            exit 1
+          fi
+          if ! LABELED_AT=$(gh api --paginate "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/timeline" \
+              --jq '.[] | select(.event == "labeled" and .label.name == "docs:ready") | .created_at' | tail -1); then
+            echo "::error::Could not read the PR timeline from the GitHub API: $LABELED_AT"
+            exit 1
+          fi
+
+          if [[ ! "$CHECK_STARTED" =~ $TS_RE ]]; then
+            echo "::error::Expected a timestamp for the check start time, got: $CHECK_STARTED"
+            exit 1
+          fi
+          # Empty is fine: the label was never applied.
+          if [[ -n "$LABELED_AT" && ! "$LABELED_AT" =~ $TS_RE ]]; then
+            echo "::error::Expected a timestamp for when docs:ready was applied, got: $LABELED_AT"
+            exit 1
+          fi
 
           echo "Check started: $CHECK_STARTED"
           echo "docs:ready last applied: ${LABELED_AT:-never}"
 
           # ISO 8601 UTC timestamps compare correctly as strings
-          if [[ -n "$CHECK_STARTED" && -n "$LABELED_AT" && "$LABELED_AT" > "$CHECK_STARTED" ]]; then
+          if [[ -n "$LABELED_AT" && "$LABELED_AT" > "$CHECK_STARTED" ]]; then
             echo "docs:ready was applied after this check started - leaving it for the docs run"
             exit 0
           fi
 
-          curl -s -o /dev/null -X DELETE \
-            -H "Authorization: token ${{ secrets.GH_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/docs:ready"
+          RESPONSE_FILE="$RUNNER_TEMP/remove_label_response.json"
+          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' -X DELETE \
+            -H "Authorization: token $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/docs:ready")
+
+          case "$HTTP_CODE" in
+            2??) echo "Removed docs:ready label" ;;
+            404) echo "docs:ready label was not on the PR - nothing to remove" ;;
+            *)
+              MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+              echo "::error::Could not remove docs:ready label (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+              exit 1
+              ;;
+          esac
 
       - name: Report status
+        # Run even if label removal failed, so the PR still gets a status when possible.
+        if: always() && steps.check.outputs.state != ''
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
         run: |
           PAYLOAD=$(jq -n \
             --arg state "${{ steps.check.outputs.state }}" \
@@ -129,10 +165,25 @@ jobs:
             '{state: $state, context: "docs/generated", description: $description}
               + (if $target_url != "" then {target_url: $target_url} else {} end)')
 
-          RESPONSE=$(curl -s -X POST \
-            -H "Authorization: token ${{ secrets.GH_TOKEN }}" \
+          RESPONSE_FILE="$RUNNER_TEMP/status_response.json"
+          HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' -X POST \
+            -H "Authorization: token $GH_TOKEN" \
             "https://api.github.com/repos/${{ github.repository }}/statuses/${{ github.event.pull_request.head.sha }}" \
             -d "$PAYLOAD")
 
-          echo "Posted state: ${{ steps.check.outputs.state }}"
-          echo "$RESPONSE" | jq -r '"API returned: \(.state) at \(.created_at)"'
+          POSTED_STATE=$(jq -r '.state // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+          if [[ "$HTTP_CODE" != 2?? || -z "$POSTED_STATE" ]]; then
+            MESSAGE=$(jq -r '.message // empty' "$RESPONSE_FILE" 2>/dev/null || true)
+            echo "::error::Could not post the docs/generated status (HTTP $HTTP_CODE): ${MESSAGE:-$(cat "$RESPONSE_FILE")}"
+            echo "Computed state was: ${{ steps.check.outputs.state }} - ${{ steps.check.outputs.desc }}"
+            exit 1
+          fi
+
+          echo "Posted state: $POSTED_STATE at $(jq -r '.created_at' "$RESPONSE_FILE")"
+
+      - name: Fail if docs or changelog are stale
+        # Fails the job too, so the problem shows even if the status above could not be posted.
+        if: always() && steps.check.outputs.state == 'failure'
+        run: |
+          echo "::error::${{ steps.check.outputs.desc }}"
+          exit 1
